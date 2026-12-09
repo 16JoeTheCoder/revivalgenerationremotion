@@ -1,0 +1,297 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Lyric sync</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; flex-direction: column; background: #101116; color: #e8e8ee; font: 14px "Segoe UI", sans-serif; }
+  header, .help { padding: 8px 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button, select { background: #242632; color: inherit; border: 1px solid #3a3d4d; border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer; }
+  button.on { background: #ffe066; color: #111; border-color: #ffe066; }
+  #clock { font: 700 20px Consolas, monospace; min-width: 90px; }
+  #status { margin-left: auto; color: #ffb45c; }
+  #stage { height: 130px; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; background: #000; }
+  #now { font-size: 36px; font-weight: 800; }
+  #now span { opacity: .45; margin: 0 .15em; }
+  #now span.sung { opacity: 1; }
+  #now span.hot { color: #ffe066; }
+  #next { opacity: .5; }
+  canvas { width: 100%; height: 150px; display: block; background: #171922; cursor: crosshair; touch-action: none; }
+  #list { flex: 1; overflow: auto; padding: 4px 12px 40px; }
+  .row { display: flex; gap: 10px; padding: 3px 6px; border-radius: 6px; align-items: center; }
+  .row.sel { background: #232636; }
+  .row.playing { box-shadow: inset 3px 0 #ffe066; }
+  .time { font-family: Consolas, monospace; min-width: 62px; color: #9aa0b8; cursor: pointer; }
+  .w { padding: 1px 5px; border-radius: 4px; cursor: pointer; display: inline-block; }
+  .w.check { text-decoration: underline wavy #ff8f5c; }
+  .w.cur { background: #4a63d8; }
+  .help { color: #9aa0b8; font-size: 12px; border-top: 1px solid #2a2c38; }
+  kbd { background: #242632; border-radius: 4px; padding: 0 5px; color: #e8e8ee; }
+</style>
+<header>
+  <button id="play">Play</button>
+  <span id="clock">0:00.00</span>
+  <select id="speed"><option value="1">1×</option><option value="0.75">0.75×</option><option value="0.5">0.5×</option></select>
+  <button id="solo">Vocals only</button>
+  <button id="tapLine">Tap line (L)</button>
+  <button id="tapWord">Tap word (W)</button>
+  <label>Shift <select id="scope"><option value="line">this line</option><option value="after">this line and after</option><option value="word">this word</option></select></label>
+  <button data-n="-0.1">−0.1s</button>
+  <button data-n="0.1">+0.1s</button>
+  <button id="undo">Undo</button>
+  <button id="save">Save (Ctrl+S)</button>
+  <span id="status"></span>
+</header>
+<div id="stage"><div id="now"></div><div id="next"></div></div>
+<canvas id="wave"></canvas>
+<div id="list"></div>
+<div class="help">
+  <span><kbd>Space</kbd> play/pause</span><span><kbd>R</kbd> replay line</span><span><kbd>↑</kbd><kbd>↓</kbd> pick line</span>
+  <span><kbd>L</kbd> line starts NOW, jumps to next line</span><span><kbd>W</kbd> word starts NOW, jumps to next word</span>
+  <span><kbd>←</kbd><kbd>→</kbd> shift 0.1s (<kbd>Shift</kbd> 0.02s)</span><span>Waveform: drag a yellow marker (word start) or blue marker (line end); click to seek</span>
+  <span>Wavy underline = low confidence</span>
+</div>
+<audio id="audio" src="/song.wav" preload="auto"></audio>
+<script>
+const $ = (id) => document.getElementById(id);
+const audio = $("audio"), canvas = $("wave"), ctx = canvas.getContext("2d");
+const TAP_LAG = 0.12; // reaction delay removed from taps, in real seconds
+const MIN = 0.04;
+let lines = [], sel = 0, word = 0, history = [], dirty = false, peaks = null, drag = null, view = 0, stopAt = null;
+
+const r2 = (x) => Math.round(x * 100) / 100;
+const fmt = (t) => `${Math.floor(t / 60)}:${(t % 60).toFixed(2).padStart(5, "0")}`;
+const all = () => lines.flatMap((l) => l.words);
+const status = (s) => ($("status").textContent = s);
+
+function snapshot() { history.push(JSON.stringify(lines)); if (history.length > 200) history.shift(); dirty = true; status("unsaved"); }
+
+// Keep every word in order and non-negative in length. `fixed` is the word just edited.
+function tidy(fixed) {
+  const ws = all(), k = ws.indexOf(fixed);
+  for (let i = k + 1; i < ws.length; i++) ws[i].start = r2(Math.max(ws[i].start, ws[i - 1].start + MIN));
+  for (let i = k - 1; i >= 0; i--) ws[i].start = r2(Math.max(0, Math.min(ws[i].start, ws[i + 1].start - MIN)));
+  ws.forEach((w, i) => {
+    const next = ws[i + 1];
+    if (next) w.end = Math.min(w.end, next.start);
+    w.end = r2(Math.max(w.end, w.start + MIN));
+    if (next) w.end = Math.min(w.end, next.start);
+  });
+}
+
+// Move a word's start; a word that ran straight into it stays joined.
+function setStart(w, t) {
+  const ws = all(), prev = ws[ws.indexOf(w) - 1];
+  const joined = prev && Math.abs(prev.end - w.start) < 0.05 && lineOf(prev) === lineOf(w);
+  const length = w.end - w.start;
+  w.start = r2(Math.max(0, t));
+  if (w.end < w.start + MIN) w.end = w.start + length;
+  if (joined) prev.end = w.start;
+  delete w.check;
+  tidy(w);
+}
+const lineOf = (w) => lines.findIndex((l) => l.words.includes(w));
+
+function shift(d) {
+  snapshot();
+  const l = lines[sel];
+  if ($("scope").value === "word") setStart(l.words[word], l.words[word].start + d);
+  else {
+    const set = $("scope").value === "line" ? l.words : lines.slice(sel).flatMap((x) => x.words);
+    set.forEach((w) => { w.start = r2(Math.max(0, w.start + d)); w.end = r2(Math.max(0, w.end + d)); });
+    tidy(d < 0 ? set[0] : set[set.length - 1]);
+  }
+  render();
+}
+
+const tapTime = () => audio.currentTime - TAP_LAG * audio.playbackRate;
+
+function tapLine() {
+  if (audio.paused) return status("press Space first, then tap while it plays");
+  snapshot();
+  const l = lines[sel], d = r2(tapTime() - l.words[0].start);
+  l.words.forEach((w) => { w.start = r2(Math.max(0, w.start + d)); w.end = r2(w.end + d); delete w.check; });
+  // The tapped line wins: neighbours give way.
+  tidy(d < 0 ? l.words[0] : l.words[l.words.length - 1]);
+  select(Math.min(sel + 1, lines.length - 1), 0);
+}
+
+function tapWord() {
+  if (audio.paused) return status("press Space first, then tap while it plays");
+  snapshot();
+  setStart(lines[sel].words[word], tapTime());
+  if (word + 1 < lines[sel].words.length) select(sel, word + 1);
+  else select(Math.min(sel + 1, lines.length - 1), 0);
+}
+
+function select(i, w = 0) {
+  sel = i; word = w; render();
+  document.querySelector(".row.sel")?.scrollIntoView({ block: "nearest" });
+}
+
+function seekLine(i, w) {
+  select(i, w ?? 0);
+  audio.currentTime = Math.max(0, lines[i].words[w ?? 0].start - 1.5);
+}
+
+function render() {
+  $("list").replaceChildren(...lines.map((l, i) => {
+    const row = document.createElement("div");
+    row.className = "row" + (i === sel ? " sel" : "");
+    const time = document.createElement("span");
+    time.className = "time"; time.textContent = fmt(l.words[0].start);
+    time.onclick = () => { seekLine(i); audio.play(); };
+    const text = document.createElement("div");
+    l.words.forEach((w, k) => {
+      const s = document.createElement("span");
+      s.className = "w" + (w.check ? " check" : "") + (i === sel && k === word ? " cur" : "");
+      s.textContent = w.w; s.title = `${fmt(w.start)} – ${fmt(w.end)}`;
+      s.onclick = () => seekLine(i, k);
+      text.append(s);
+    });
+    row.append(time, text);
+    return row;
+  }));
+}
+
+// Waveform: 10 s window around the playhead, playing or paused.
+const SPAN = 10;
+function draw() {
+  const W = canvas.clientWidth, H = canvas.clientHeight;
+  if (canvas.width !== W) { canvas.width = W; canvas.height = H; }
+  const t = audio.currentTime;
+  if (!drag) view = Math.max(0, t - SPAN * 0.35);
+  const x = (s) => ((s - view) / SPAN) * W;
+  ctx.clearRect(0, 0, W, H);
+  if (peaks) {
+    ctx.fillStyle = "#596086";
+    for (let px = 0; px < W; px++) {
+      const h = (peaks[Math.floor((view + (px / W) * SPAN) * 200)] ?? 0) * H * 0.9;
+      ctx.fillRect(px, (H - h) / 2, 1, Math.max(1, h));
+    }
+  }
+  ctx.font = "13px Segoe UI";
+  lines.forEach((l, i) => l.words.forEach((w, k) => {
+    if (w.end < view || w.start > view + SPAN) return;
+    ctx.fillStyle = i === sel ? "rgba(255,224,102,.12)" : "rgba(255,255,255,.05)";
+    ctx.fillRect(x(w.start), 0, x(w.end) - x(w.start), H);
+    ctx.fillStyle = i === sel ? "#ffe066" : "#8a8fa8";
+    ctx.fillRect(x(w.start), 0, i === sel && k === word ? 3 : 1, H);
+    ctx.fillText(w.w, x(w.start) + 4, 15 + (k % 3) * 15);
+    if (k === l.words.length - 1) { ctx.fillStyle = "#6db4ff"; ctx.fillRect(x(w.end) - 1, H / 2, 2, H / 2); }
+  }));
+  ctx.fillStyle = "#ff5c6c"; ctx.fillRect(x(t), 0, 2, H);
+}
+
+function tick() {
+  const t = audio.currentTime;
+  $("clock").textContent = fmt(t);
+  $("play").textContent = audio.paused ? "Play" : "Pause";
+  if (stopAt !== null && t >= stopAt) { audio.pause(); stopAt = null; }
+  let cur = -1;
+  lines.forEach((l, i) => { if (t >= l.words[0].start - 0.6) cur = i; });
+  [...$("list").children].forEach((row, i) => row.classList.toggle("playing", i === cur));
+  const shown = lines[cur];
+  const key = shown ? cur + shown.text : "";
+  if ($("now").dataset.key !== key) {
+    $("now").dataset.key = key;
+    $("now").replaceChildren(...(shown?.words ?? []).map((w) => Object.assign(document.createElement("span"), { textContent: w.w })));
+    $("next").textContent = lines[cur + 1]?.text ?? "";
+  }
+  shown?.words.forEach((w, k) => {
+    const s = $("now").children[k];
+    s.className = t >= w.start ? (t < Math.max(w.end, w.start + 0.2) ? "sung hot" : "sung") : "";
+  });
+  draw();
+  requestAnimationFrame(tick);
+}
+
+const at = (e) => view + (e.offsetX / canvas.clientWidth) * SPAN;
+canvas.onpointerdown = (e) => {
+  const t = at(e), grab = (7 / canvas.clientWidth) * SPAN;
+  let best = null;
+  lines.forEach((l, i) => l.words.forEach((w, k) => {
+    const options = [["start", w.start]];
+    if (k === l.words.length - 1 && e.offsetY > canvas.clientHeight / 2) options.push(["end", w.end]);
+    for (const [edge, s] of options) {
+      const d = Math.abs(s - t);
+      if (d < grab && (!best || d < best.d)) best = { d, i, k, w, edge };
+    }
+  }));
+  if (!best) { audio.currentTime = Math.max(0, t); return; }
+  audio.pause(); snapshot(); drag = best; select(best.i, best.k);
+  canvas.setPointerCapture(e.pointerId);
+};
+canvas.onpointermove = (e) => {
+  if (!drag) return;
+  if (drag.edge === "start") setStart(drag.w, at(e));
+  else {
+    const ws = all(), next = ws[ws.indexOf(drag.w) + 1];
+    drag.w.end = r2(Math.min(Math.max(at(e), drag.w.start + MIN), next?.start ?? Infinity));
+    delete drag.w.check;
+  }
+};
+canvas.onpointerup = () => {
+  if (!drag) return;
+  audio.currentTime = Math.max(0, (drag.edge === "start" ? drag.w.start : drag.w.end) - 1);
+  stopAt = audio.currentTime + 2.5; audio.play();
+  drag = null; render();
+};
+
+// Pausing stays exactly where you are: the selection moves to the line under the playhead.
+function toggle() {
+  stopAt = null;
+  if (audio.paused) return audio.play();
+  audio.pause();
+  const t = audio.currentTime;
+  const i = Math.max(0, lines.findLastIndex((l) => t >= l.words[0].start - 0.6));
+  select(i, Math.max(0, lines[i].words.findLastIndex((w) => t >= w.start)));
+}
+$("play").onclick = toggle;
+$("speed").onchange = (e) => (audio.playbackRate = Number(e.target.value));
+$("solo").onclick = () => {
+  const t = audio.currentTime, playing = !audio.paused, on = $("solo").classList.toggle("on");
+  audio.src = on ? "/vocals.wav" : "/song.wav";
+  audio.onloadedmetadata = () => { audio.currentTime = t; audio.playbackRate = Number($("speed").value); if (playing) audio.play(); };
+};
+$("tapLine").onclick = tapLine;
+$("tapWord").onclick = tapWord;
+document.querySelectorAll("[data-n]").forEach((b) => (b.onclick = () => shift(Number(b.dataset.n))));
+$("undo").onclick = () => { if (!history.length) return; lines = JSON.parse(history.pop()); dirty = true; status("unsaved"); render(); };
+async function save() {
+  const res = await fetch("/words", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(lines) });
+  if (res.ok) { dirty = false; status("saved " + new Date().toLocaleTimeString()); }
+  else status("SAVE FAILED: " + (await res.text()));
+}
+$("save").onclick = () => save().catch((e) => status("SAVE FAILED: " + e.message));
+
+addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && k === "s") { e.preventDefault(); return $("save").click(); }
+  if ((e.ctrlKey || e.metaKey) && k === "z") { e.preventDefault(); return $("undo").click(); }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  document.activeElement?.blur();
+  const step = e.shiftKey ? 0.02 : 0.1;
+  const act = {
+    " ": toggle, l: tapLine, w: tapWord,
+    r: () => { seekLine(sel); audio.play(); },
+    arrowup: () => seekLine(Math.max(0, sel - 1)),
+    arrowdown: () => seekLine(Math.min(lines.length - 1, sel + 1)),
+    arrowleft: () => shift(-step), arrowright: () => shift(step),
+  }[k];
+  if (act) { e.preventDefault(); if (!e.repeat || k.startsWith("arrow")) act(); }
+});
+addEventListener("beforeunload", (e) => { if (dirty) e.preventDefault(); });
+
+(async () => {
+  lines = await (await fetch("/words")).json();
+  render(); tick();
+  status("loading waveform…");
+  const buf = await new OfflineAudioContext(1, 1, 8000).decodeAudioData(await (await fetch("/vocals.wav")).arrayBuffer());
+  const data = buf.getChannelData(0), n = Math.floor(buf.sampleRate / 200);
+  peaks = new Float32Array(Math.ceil(data.length / n));
+  for (let i = 0; i < data.length; i++) { const p = Math.floor(i / n); peaks[p] = Math.max(peaks[p], Math.abs(data[i])); }
+  const top = peaks.reduce((a, b) => Math.max(a, b), 0) || 1;
+  peaks = peaks.map((v) => v / top);
+  status("");
+})().catch((e) => status("LOAD FAILED: " + e.message));
+</script>
